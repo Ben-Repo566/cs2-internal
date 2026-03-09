@@ -3,5 +3,5 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="Ai cheat.vcxproj" />
+  <Project Path="Ai cheat.vcxproj" Id="13971f07-a172-4540-81a4-a44cbc34c60c" />
 </Solution>

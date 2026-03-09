@@ -12,8 +12,9 @@ HMODULE g_hModule = nullptr;
 
 // Main cheat thread
 DWORD WINAPI MainThread(LPVOID lpParam) {
-    // Allocate console for debugging
+    // Allocate console for debugging (hidden to avoid stealing focus)
     AllocConsole();
+    ShowWindow(GetConsoleWindow(), SW_HIDE);
     FILE* fDummy;
     freopen_s(&fDummy, "CONOUT$", "w", stdout);
     freopen_s(&fDummy, "CONOUT$", "w", stderr);

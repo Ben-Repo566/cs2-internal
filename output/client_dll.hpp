@@ -1,5 +1,5 @@
 // Generated using https://github.com/a2x/cs2-dumper
-// 2026-02-10 09:22:25.025862900 UTC
+// 2026-03-09 23:14:38.275239300 UTC
 
 #pragma once
 
@@ -9,8 +9,8 @@
 namespace cs2_dumper {
     namespace schemas {
         // Module: client.dll
-        // Class count: 533
-        // Enum count: 16
+        // Class count: 528
+        // Enum count: 12
         namespace client_dll {
             // Alignment: 4
             // Member count: 5
@@ -7909,27 +7909,6 @@ namespace cs2_dumper {
                 constexpr std::ptrdiff_t m_PreGenerationKVs = 0x18; // KeyValues3
                 constexpr std::ptrdiff_t m_FinalKVs = 0x58; // KeyValues3
                 constexpr std::ptrdiff_t m_vecGeneratedTextures = 0x80; // CUtlVector<GeneratedTextureHandle_t>
-            }
-            // Parent: None
-            // Field count: 0
-            namespace 2_ {
-            }
-            // Parent: None
-            // Field count: 0
-            namespace _ {
-            }
-            // Parent: None
-            // Field count: 1
-            namespace _ {
-                constexpr std::ptrdiff_t  = 0x80007866; // 
-            }
-            // Parent: None
-            // Field count: 0
-            namespace D_COMPRESSED_NORMALS_AND_TANGENTS {
-            }
-            // Parent: None
-            // Field count: 0
-            namespace cables_vfx_feature {
             }
         }
     }

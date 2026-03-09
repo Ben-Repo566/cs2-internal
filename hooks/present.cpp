@@ -1,783 +1,538 @@
-// hooks/present.cpp - IDXGISwapChain::Present Hook
+// hooks/present.cpp
 #include "pch.h"
 
-// ImGui Win32 handler
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+// Safe memory read - returns false on bad address
+template<typename T>
+static bool SafeRead(uintptr_t addr, T& out) {
+    __try {
+        if (!addr) return false;
+        out = *(T*)addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 namespace Hooks {
-    // Typedefs
-    typedef HRESULT(__stdcall* Present_t)(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags);
-    typedef HRESULT(__stdcall* ResizeBuffers_t)(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags);
-    typedef LRESULT(__stdcall* WndProc_t)(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-    // Original functions
-    Present_t oPresent = nullptr;
+    // --- Types ---
+    typedef HRESULT(__stdcall* Present_t)(IDXGISwapChain*, UINT, UINT);
+    typedef HRESULT(__stdcall* ResizeBuffers_t)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+    typedef LRESULT(__stdcall* WndProc_t)(HWND, UINT, WPARAM, LPARAM);
+
+    // --- Hooks ---
+    Present_t       oPresent       = nullptr;
     ResizeBuffers_t oResizeBuffers = nullptr;
-    WndProc_t oWndProc = nullptr;
+    WndProc_t       oWndProc       = nullptr;
 
-    // D3D11 objects
-    ID3D11Device* g_pDevice = nullptr;
-    ID3D11DeviceContext* g_pContext = nullptr;
-    ID3D11RenderTargetView* g_pRenderTargetView = nullptr;
+    // --- D3D11 ---
+    ID3D11Device*            g_pDevice          = nullptr;
+    ID3D11DeviceContext*     g_pContext         = nullptr;
+    ID3D11RenderTargetView*  g_pRTV             = nullptr;
+    HWND                     g_hWnd             = nullptr;
+    bool                     g_bInit            = false;
 
-    // Window
-    HWND g_hWnd = nullptr;
+    // --- Module offsets (2026-03-09 dump) ---
+    constexpr uintptr_t OFF_ENTITY_LIST       = 0x24AD228;
+    constexpr uintptr_t OFF_LOCAL_PAWN        = 0x2067B60;
+    constexpr uintptr_t OFF_VIEW_MATRIX       = 0x230DF20;
+    constexpr uintptr_t OFF_VIEW_ANGLES       = 0x2318648;
 
-    // State
-    bool g_bInitialized = false;
-    bool g_bMenuOpen = true;
+    // --- Schema offsets (hardcoded from dump, stable across CS2 updates) ---
+    constexpr uintptr_t H_HEALTH       = 0x354;  // C_BaseEntity::m_iHealth
+    constexpr uintptr_t H_TEAMNUM      = 0x3F3;  // C_BaseEntity::m_iTeamNum
+    constexpr uintptr_t H_LIFESTATE    = 0x35C;  // C_BaseEntity::m_lifeState
+    constexpr uintptr_t H_GAMESCENE    = 0x338;  // C_BaseEntity::m_pGameSceneNode
+    constexpr uintptr_t H_ABSORIGIN    = 0xD0;   // CGameSceneNode::m_vecAbsOrigin
+    constexpr uintptr_t H_HPLAYERPAWN  = 0x90C;  // CCSPlayerController::m_hPlayerPawn
+    constexpr uintptr_t H_HPAWN        = 0x6C4;  // CBasePlayerController::m_hPawn
+    constexpr uintptr_t H_PLAYERNAME   = 0x6F8;  // CBasePlayerController::m_iszPlayerName
+    constexpr uintptr_t H_VIEWOFFSET   = 0xD58;  // C_BaseModelEntity::m_vecViewOffset
+    constexpr uintptr_t H_AIMPUNCH     = 0x16CC; // C_CSPlayerPawn::m_aimPunchAngle
+    constexpr uintptr_t H_CROSSHAIRID  = 0x3EAC; // C_CSPlayerPawn::m_iIDEntIndex
+    constexpr uintptr_t BONE_ARRAY_OFF = 0x160 + 0x80; // CSkeletonInstance::m_modelState + 0x80
 
-    // Feature toggles
-    bool g_bEspEnabled = true;
-    bool g_bEspBoxes = true;
-    bool g_bEspHealth = true;
-    bool g_bEspNames = true;
-    bool g_bEspFovCircle = true;
-    bool g_bAimbotEnabled = false;
-    bool g_bTriggerbotEnabled = false;
+    // --- Feature toggles ---
+    bool g_espEnabled    = true;
+    bool g_espBoxes      = true;
+    bool g_espHealth     = true;
+    bool g_espNames      = true;
+    bool g_espTeamCheck  = true;
+    bool g_espSkeleton   = true;
+    bool g_espHeadDot    = true;
+    bool g_aimbotEnabled = false;
+    float g_aimbotFov    = 5.0f;
+    float g_aimbotSmooth = 5.0f;
+    bool g_aimbotTeam    = true;
+    int  g_aimbotBone    = 6; // head
+    bool g_trigEnabled   = false;
 
-    // Aimbot settings
-    float g_fAimbotFov = 5.0f;
-    float g_fAimbotSmooth = 5.0f;
-    bool g_bAimbotTeamCheck = true;
-    bool g_bAimbotRcs = true;
-    int g_nAimbotBone = 6; // Head
+    // --- State ---
+    bool           g_bRunning       = true;
+    bool           g_bMenuOpen      = true;
+    int            g_screenW        = 1920;
+    int            g_screenH        = 1080;
+    HANDLE         g_hAimbotThread  = nullptr;
+    HANDLE         g_hTrigThread    = nullptr;
+    uintptr_t      g_stride         = 0; // auto-detected entity stride
 
-    // Thread handles
-    HANDLE g_hAimbotThread = nullptr;
-    HANDLE g_hTriggerbotThread = nullptr;
-    bool g_bRunning = true;
-
-    // Forward declarations
+    // --- Forward declarations ---
     void RenderMenu();
     void RenderESP();
     void RunAimbot();
     void RunTriggerbot();
-    DWORD WINAPI AimbotThread(LPVOID lpParam);
-    DWORD WINAPI TriggerbotThread(LPVOID lpParam);
+    DWORD WINAPI AimbotThread(LPVOID);
+    DWORD WINAPI TrigThread(LPVOID);
 
+    // =========================================================
+    // Entity helpers
+    // =========================================================
+
+    uintptr_t GetEntity(uintptr_t list, int idx, uintptr_t stride) {
+        uintptr_t chunk = 0;
+        if (!SafeRead<uintptr_t>(list + 0x10 + 8 * ((idx & 0x7FFF) >> 9), chunk) || !chunk) return 0;
+        uintptr_t ent = 0;
+        SafeRead<uintptr_t>(chunk + stride * (idx & 0x1FF), ent);
+        return ent;
+    }
+
+    uintptr_t GetPawn(uintptr_t list, uintptr_t ctrl, uintptr_t stride) {
+        uint32_t h = 0;
+        if (SafeRead<uint32_t>(ctrl + H_HPLAYERPAWN, h) && h) {
+            uintptr_t p = GetEntity(list, h & 0x7FFF, stride);
+            if (p) return p;
+        }
+        h = 0;
+        if (SafeRead<uint32_t>(ctrl + H_HPAWN, h) && h)
+            return GetEntity(list, h & 0x7FFF, stride);
+        return 0;
+    }
+
+    void DrawSkeleton(ImDrawList* dl, uintptr_t pawn, const view_matrix_t& vm, int sw, int sh, ImU32 col) {
+        uintptr_t gsn = 0; SafeRead<uintptr_t>(pawn + H_GAMESCENE, gsn); if (!gsn) return;
+        uintptr_t ba  = 0; SafeRead<uintptr_t>(gsn + BONE_ARRAY_OFF, ba); if (!ba) return;
+
+        // CS2 bone pairs: {from, to}
+        static const int pairs[][2] = {
+            {6,5},{5,4},{4,3},{3,2},{2,1},          // spine + neck
+            {4,8},{8,9},{9,10},{10,11},              // left arm
+            {4,13},{13,14},{14,15},{15,16},          // right arm
+            {1,22},{22,23},{23,24},                  // left leg
+            {1,25},{25,26},{26,27}                   // right leg
+        };
+
+        for (auto& p : pairs) {
+            Vector3 w0{}, w1{};
+            SafeRead<Vector3>(ba + p[0] * 32, w0);
+            SafeRead<Vector3>(ba + p[1] * 32, w1);
+            if ((w0.x == 0 && w0.y == 0) || (w1.x == 0 && w1.y == 0)) continue;
+            Vector2 s0{}, s1{};
+            if (WorldToScreen(w0, s0, vm, sw, sh) && WorldToScreen(w1, s1, vm, sw, sh))
+                dl->AddLine(ImVec2(s0.x, s0.y), ImVec2(s1.x, s1.y), col, 1.1f);
+        }
+    }
+
+    Vector3 GetBonePos(uintptr_t pawn, int bone) {
+        uintptr_t gsn = 0; SafeRead<uintptr_t>(pawn + H_GAMESCENE, gsn); if (!gsn) return {};
+        uintptr_t ba  = 0; SafeRead<uintptr_t>(gsn + BONE_ARRAY_OFF, ba);
+        if (ba) {
+            Vector3 p{}; SafeRead<Vector3>(ba + bone * 32, p);
+            if (p.x != 0 || p.y != 0) return p;
+        }
+        Vector3 o{}; SafeRead<Vector3>(gsn + H_ABSORIGIN, o); o.z += 72.f; return o;
+    }
+
+    // =========================================================
     // WndProc hook
+    // =========================================================
     LRESULT CALLBACK hkWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-        if (msg == WM_KEYDOWN && wParam == VK_INSERT) {
-            g_bMenuOpen = !g_bMenuOpen;
-            return 0;
-        }
-
-        if (g_bMenuOpen) {
-            if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) {
-                return 0;
-            }
-        }
-
+        if (msg == WM_KEYDOWN && wParam == VK_INSERT) { g_bMenuOpen = !g_bMenuOpen; return 0; }
+        if (g_bMenuOpen && ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) return 0;
         return CallWindowProcA(oWndProc, hWnd, msg, wParam, lParam);
     }
 
+    // =========================================================
     // Present hook
-    HRESULT __stdcall hkPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags) {
-        if (!g_bInitialized) {
-            // Get device and context
-            if (SUCCEEDED(pSwapChain->GetDevice(__uuidof(ID3D11Device), (void**)&g_pDevice))) {
+    // =========================================================
+    HRESULT __stdcall hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+        if (!g_bInit) {
+            if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&g_pDevice))) {
                 g_pDevice->GetImmediateContext(&g_pContext);
-
-                // Get window handle
-                DXGI_SWAP_CHAIN_DESC desc;
-                pSwapChain->GetDesc(&desc);
-                g_hWnd = desc.OutputWindow;
-
-                // Create render target view
-                ID3D11Texture2D* pBackBuffer = nullptr;
-                pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
-                if (pBackBuffer) {
-                    g_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &g_pRenderTargetView);
-                    pBackBuffer->Release();
-                }
-
-                // Hook WndProc
+                DXGI_SWAP_CHAIN_DESC desc; sc->GetDesc(&desc); g_hWnd = desc.OutputWindow;
+                ID3D11Texture2D* bb = nullptr;
+                sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb);
+                if (bb) { g_pDevice->CreateRenderTargetView(bb, nullptr, &g_pRTV); bb->Release(); }
                 oWndProc = (WndProc_t)SetWindowLongPtrA(g_hWnd, GWLP_WNDPROC, (LONG_PTR)hkWndProc);
-
-                // Initialize ImGui
                 ImGui::CreateContext();
-                ImGuiIO& io = ImGui::GetIO();
-                io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-                
                 ImGui::StyleColorsDark();
                 ImGui_ImplWin32_Init(g_hWnd);
                 ImGui_ImplDX11_Init(g_pDevice, g_pContext);
-
-                g_bInitialized = true;
+                g_bInit = true;
             }
         }
 
-        if (g_bInitialized) {
-            // Start ImGui frame
+        if (g_bInit) {
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
 
-            // Render menu
-            if (g_bMenuOpen) {
-                RenderMenu();
-            }
+            ImGuiIO& io = ImGui::GetIO();
+            g_screenW = (int)io.DisplaySize.x;
+            g_screenH = (int)io.DisplaySize.y;
 
-            // Render ESP (this is fast, keep in render loop)
-            if (g_bEspEnabled) {
-                RenderESP();
-            }
+            if (g_bMenuOpen)  RenderMenu();
+            if (g_espEnabled) RenderESP();
 
-            // NOTE: Aimbot and Triggerbot run in separate threads now!
-
-            // Render ImGui
             ImGui::Render();
-            g_pContext->OMSetRenderTargets(1, &g_pRenderTargetView, nullptr);
+            g_pContext->OMSetRenderTargets(1, &g_pRTV, nullptr);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         }
 
-        return oPresent(pSwapChain, SyncInterval, Flags);
+        return oPresent(sc, sync, flags);
     }
 
-    // ResizeBuffers hook (handle window resize)
-    HRESULT __stdcall hkResizeBuffers(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags) {
-        if (g_pRenderTargetView) {
-            g_pRenderTargetView->Release();
-            g_pRenderTargetView = nullptr;
-        }
-
-        HRESULT hr = oResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
-
-        // Recreate render target view
-        ID3D11Texture2D* pBackBuffer = nullptr;
-        pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
-        if (pBackBuffer) {
-            g_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &g_pRenderTargetView);
-            pBackBuffer->Release();
-        }
-
+    // =========================================================
+    // ResizeBuffers hook
+    // =========================================================
+    HRESULT __stdcall hkResizeBuffers(IDXGISwapChain* sc, UINT bc, UINT w, UINT h, DXGI_FORMAT fmt, UINT scf) {
+        if (g_pRTV) { g_pRTV->Release(); g_pRTV = nullptr; }
+        HRESULT hr = oResizeBuffers(sc, bc, w, h, fmt, scf);
+        ID3D11Texture2D* bb = nullptr;
+        sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb);
+        if (bb) { g_pDevice->CreateRenderTargetView(bb, nullptr, &g_pRTV); bb->Release(); }
         return hr;
     }
 
-    // Get swapchain via dummy device
-    IDXGISwapChain* GetSwapChain() {
-        // Create dummy window
-        WNDCLASSEXA wc = { sizeof(WNDCLASSEXA), CS_CLASSDC, DefWindowProcA, 0, 0, GetModuleHandleA(nullptr), nullptr, nullptr, nullptr, nullptr, "DummyClass", nullptr };
-        RegisterClassExA(&wc);
-        HWND hWnd = CreateWindowA("DummyClass", "", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
-
-        DXGI_SWAP_CHAIN_DESC sd = {};
-        sd.BufferCount = 1;
-        sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.OutputWindow = hWnd;
-        sd.SampleDesc.Count = 1;
-        sd.Windowed = TRUE;
-        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-
-        ID3D11Device* pDevice = nullptr;
-        ID3D11DeviceContext* pContext = nullptr;
-        IDXGISwapChain* pSwapChain = nullptr;
-
-        D3D_FEATURE_LEVEL featureLevel;
-        D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &pSwapChain, &pDevice, &featureLevel, &pContext);
-
-        // Get vtable
-        void** pVTable = *(void***)pSwapChain;
-
-        // Store pointers for hooking
-        static void* presentAddr = pVTable[8];
-        static void* resizeBuffersAddr = pVTable[13];
-
-        // Cleanup dummy objects
-        pContext->Release();
-        pDevice->Release();
-        pSwapChain->Release();
-        DestroyWindow(hWnd);
-        UnregisterClassA("DummyClass", wc.hInstance);
-
-        // Return vtable addresses via static
-        return (IDXGISwapChain*)presentAddr; // Abuse return to pass present address
-    }
-
-    void Initialize() {
-        // Get Present address
-        WNDCLASSEXA wc = { sizeof(WNDCLASSEXA), CS_CLASSDC, DefWindowProcA, 0, 0, GetModuleHandleA(nullptr), nullptr, nullptr, nullptr, nullptr, "DX11Hook", nullptr };
-        RegisterClassExA(&wc);
-        HWND hWnd = CreateWindowA("DX11Hook", "", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
-
-        DXGI_SWAP_CHAIN_DESC sd = {};
-        sd.BufferCount = 1;
-        sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.OutputWindow = hWnd;
-        sd.SampleDesc.Count = 1;
-        sd.Windowed = TRUE;
-        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-
-        ID3D11Device* pDevice = nullptr;
-        ID3D11DeviceContext* pContext = nullptr;
-        IDXGISwapChain* pSwapChain = nullptr;
-        D3D_FEATURE_LEVEL featureLevel;
-
-        if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &pSwapChain, &pDevice, &featureLevel, &pContext))) {
-            DestroyWindow(hWnd);
-            UnregisterClassA("DX11Hook", wc.hInstance);
-            return;
-        }
-
-        // Get vtable
-        void** pVTable = *(void***)pSwapChain;
-        void* pPresent = pVTable[8];
-        void* pResizeBuffers = pVTable[13];
-
-        // Cleanup
-        pContext->Release();
-        pDevice->Release();
-        pSwapChain->Release();
-        DestroyWindow(hWnd);
-        UnregisterClassA("DX11Hook", wc.hInstance);
-
-        // Initialize MinHook
-        MH_Initialize();
-
-        // Hook Present
-        MH_CreateHook(pPresent, &hkPresent, (void**)&oPresent);
-        MH_EnableHook(pPresent);
-
-        // Hook ResizeBuffers
-        MH_CreateHook(pResizeBuffers, &hkResizeBuffers, (void**)&oResizeBuffers);
-        MH_EnableHook(pResizeBuffers);
-
-        // Start feature threads
-        g_bRunning = true;
-        g_hAimbotThread = CreateThread(nullptr, 0, AimbotThread, nullptr, 0, nullptr);
-        g_hTriggerbotThread = CreateThread(nullptr, 0, TriggerbotThread, nullptr, 0, nullptr);
-        
-        printf("[+] Feature threads started\n");
-    }
-
-    void Shutdown() {
-        // Stop feature threads
-        g_bRunning = false;
-        
-        if (g_hAimbotThread) {
-            WaitForSingleObject(g_hAimbotThread, 1000);
-            CloseHandle(g_hAimbotThread);
-            g_hAimbotThread = nullptr;
-        }
-        if (g_hTriggerbotThread) {
-            WaitForSingleObject(g_hTriggerbotThread, 1000);
-            CloseHandle(g_hTriggerbotThread);
-            g_hTriggerbotThread = nullptr;
-        }
-        
-        printf("[+] Feature threads stopped\n");
-
-        // Disable hooks
-        MH_DisableHook(MH_ALL_HOOKS);
-        MH_Uninitialize();
-
-        // Restore WndProc
-        if (oWndProc) {
-            SetWindowLongPtrA(g_hWnd, GWLP_WNDPROC, (LONG_PTR)oWndProc);
-        }
-
-        // Shutdown ImGui
-        if (g_bInitialized) {
-            ImGui_ImplDX11_Shutdown();
-            ImGui_ImplWin32_Shutdown();
-            ImGui::DestroyContext();
-        }
-
-        // Release D3D objects
-        if (g_pRenderTargetView) g_pRenderTargetView->Release();
-        if (g_pContext) g_pContext->Release();
-        if (g_pDevice) g_pDevice->Release();
-    }
-
+    // =========================================================
+    // Menu
+    // =========================================================
     void RenderMenu() {
-        ImGui::SetNextWindowSize(ImVec2(350, 300), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(320, 280), ImGuiCond_FirstUseEver);
         ImGui::Begin("CS2 Cheat", &g_bMenuOpen, ImGuiWindowFlags_NoCollapse);
 
-        // ESP Section
         if (ImGui::CollapsingHeader("ESP", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::Checkbox("Enable ESP", &g_bEspEnabled);
-            ImGui::Checkbox("Boxes", &g_bEspBoxes);
-            ImGui::Checkbox("Health", &g_bEspHealth);
-            ImGui::Checkbox("Names", &g_bEspNames);
-            ImGui::Checkbox("FOV Circle", &g_bEspFovCircle);
+            ImGui::Checkbox("Enable ESP",    &g_espEnabled);
+            ImGui::Checkbox("Boxes",         &g_espBoxes);
+            ImGui::Checkbox("Skeleton",      &g_espSkeleton);
+            ImGui::Checkbox("Head Dot",      &g_espHeadDot);
+            ImGui::Checkbox("Health",        &g_espHealth);
+            ImGui::Checkbox("Names",         &g_espNames);
+            ImGui::Checkbox("Team Check",    &g_espTeamCheck);
         }
-
-        // Aimbot Section
         if (ImGui::CollapsingHeader("Aimbot")) {
-                ImGui::Checkbox("Aimbot Enabled", &g_bAimbotEnabled);
-                ImGui::SliderFloat("Aimbot FOV", &g_fAimbotFov, 1.0f, 50.0f);
-                ImGui::SliderFloat("Aimbot Smoothing", &g_fAimbotSmooth, 1.0f, 50.0f);
-                ImGui::Checkbox("Aimbot Team Check", &g_bAimbotTeamCheck);
-                ImGui::Checkbox("Aimbot RCS", &g_bAimbotRcs);
-                
-                const char* bones[] = { "Head", "Neck", "Chest" };
-                static int boneIdx = 0;
-                if (ImGui::Combo("Target Bone", &boneIdx, bones, IM_ARRAYSIZE(bones))) {
-                    if (boneIdx == 0) g_nAimbotBone = 6;
-                    else if (boneIdx == 1) g_nAimbotBone = 5;
-                    else if (boneIdx == 2) g_nAimbotBone = 4;
-                }
+            ImGui::Checkbox("Enable (hold RMB)", &g_aimbotEnabled);
+            ImGui::SliderFloat("FOV",      &g_aimbotFov,    1.f, 40.f);
+            ImGui::SliderFloat("Smooth",   &g_aimbotSmooth, 1.f, 20.f);
+            ImGui::Checkbox("Team Check",  &g_aimbotTeam);
+            const char* bones[] = { "Head", "Neck", "Chest" };
+            static int bi = 0;
+            if (ImGui::Combo("Bone", &bi, bones, 3)) {
+                g_aimbotBone = (bi == 0) ? 6 : (bi == 1) ? 5 : 4;
+            }
         }
-
-        // Triggerbot Section
         if (ImGui::CollapsingHeader("Triggerbot")) {
-            ImGui::Checkbox("Enable Triggerbot", &g_bTriggerbotEnabled);
+            ImGui::Checkbox("Enable Triggerbot", &g_trigEnabled);
         }
 
         ImGui::Separator();
-        ImGui::Text("Press INSERT to toggle menu");
-        ImGui::Text("Press END to unload");
-
+        ImGui::TextDisabled("INSERT = toggle menu");
+        ImGui::TextDisabled("Stride: 0x%X", (unsigned)g_stride);
         ImGui::End();
     }
 
+    // =========================================================
+    // ESP
+    // =========================================================
     void RenderESP() {
-        // Get game modules and offsets
-        uintptr_t clientBase = (uintptr_t)GetModuleHandleA("client.dll");
-        if (!clientBase) return;
+        uintptr_t client = (uintptr_t)GetModuleHandleA("client.dll");
+        if (!client) return;
 
-        // Get entity list
-        uintptr_t entityList = *(uintptr_t*)(clientBase + cs2_dumper::offsets::client_dll::dwEntityList);
-        if (!entityList) return;
+        uintptr_t elist = 0; SafeRead<uintptr_t>(client + OFF_ENTITY_LIST, elist); if (!elist) return;
+        uintptr_t lpawn = 0; SafeRead<uintptr_t>(client + OFF_LOCAL_PAWN,  lpawn); if (!lpawn) return;
 
-        // Get local player pawn
-        uintptr_t localPawn = *(uintptr_t*)(clientBase + cs2_dumper::offsets::client_dll::dwLocalPlayerPawn);
-        if (!localPawn) return;
+        // Stride auto-detection (re-runs every frame until valid players found)
+        if (!g_stride) {
+            for (uintptr_t s : {(uintptr_t)0x78, (uintptr_t)0x70, (uintptr_t)0x80}) {
+                for (int i = 1; i <= 64; i++) {
+                    uintptr_t ctrl = GetEntity(elist, i, s); if (!ctrl) continue;
+                    uintptr_t pw   = GetPawn(elist, ctrl, s); if (!pw) continue;
+                    int hp = 0; SafeRead<int>(pw + H_HEALTH, hp);
+                    if (hp > 0 && hp <= 100) { g_stride = s; break; }
+                }
+                if (g_stride) break;
+            }
+            if (!g_stride) return; // no players yet, try next frame
+        }
 
-        // Get local team
-        int localTeam = *(uint8_t*)(localPawn + 0x3F3); // m_iTeamNum
+        ImGuiIO& io  = ImGui::GetIO();
+        int sw = (int)io.DisplaySize.x, sh = (int)io.DisplaySize.y;
+        if (sw < 10 || sh < 10) return;
 
-        // Get view matrix
-        view_matrix_t viewMatrix;
-        memcpy(&viewMatrix, (void*)(clientBase + 0x230CC90), sizeof(view_matrix_t)); // dwViewMatrix
+        view_matrix_t vm; memcpy(&vm, (void*)(client + OFF_VIEW_MATRIX), sizeof(vm));
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
 
-        // Get screen size
-        ImGuiIO& io = ImGui::GetIO();
-        int screenWidth = (int)io.DisplaySize.x;
-        int screenHeight = (int)io.DisplaySize.y;
+        uint8_t localTeam = 0;
+        SafeRead<uint8_t>(lpawn + H_TEAMNUM, localTeam);
 
-        // Get background draw list
-        ImDrawList* drawList = ImGui::GetBackgroundDrawList();
-
-        // Iterate entities
+        int drawn = 0;
         for (int i = 1; i <= 64; i++) {
-            // Get list entry
-            uintptr_t listEntry = *(uintptr_t*)(entityList + 0x10 + 8 * (i >> 9));
-            if (!listEntry) continue;
+            uintptr_t ctrl = GetEntity(elist, i, g_stride); if (!ctrl) continue;
+            uintptr_t pawn = GetPawn(elist, ctrl, g_stride); if (!pawn || pawn == lpawn) continue;
 
-            // Get controller (STRIDE IS 0x70!)
-            uintptr_t controller = *(uintptr_t*)(listEntry + 0x70 * (i & 0x1FF));
-            if (!controller) continue;
+            int hp = 0; SafeRead<int>(pawn + H_HEALTH, hp); if (hp <= 0 || hp > 100) continue;
+            uint8_t ls = 1; SafeRead<uint8_t>(pawn + H_LIFESTATE, ls); if (ls != 0) continue;
 
-            // Get pawn handle
-            uint32_t pawnHandle = *(uint32_t*)(controller + 0x6C4); // m_hPawn
-            if (!pawnHandle) continue;
+            uint8_t team = 0; SafeRead<uint8_t>(pawn + H_TEAMNUM, team);
+            if (g_espTeamCheck && team == localTeam) continue;
 
-            // Get pawn entry
-            uintptr_t pawnEntry = *(uintptr_t*)(entityList + 0x10 + 8 * ((pawnHandle & 0x7FFF) >> 9));
-            if (!pawnEntry) continue;
+            uintptr_t gsn = 0; SafeRead<uintptr_t>(pawn + H_GAMESCENE, gsn); if (!gsn) continue;
+            Vector3 origin{}; SafeRead<Vector3>(gsn + H_ABSORIGIN, origin);
+            if (origin.x == 0 && origin.y == 0) continue;
 
-            // Get pawn
-            uintptr_t pawn = *(uintptr_t*)(pawnEntry + 0x70 * (pawnHandle & 0x1FF));
-            if (!pawn || pawn == localPawn) continue;
+            Vector3 head = origin;
+            uintptr_t ba = 0; SafeRead<uintptr_t>(gsn + BONE_ARRAY_OFF, ba);
+            if (ba) { Vector3 b{}; SafeRead<Vector3>(ba + 6*32, b); if (b.x||b.y) head = b; else head.z += 72.f; }
+            else     { head.z += 72.f; }
 
-            // Read pawn data
-            int health = *(int*)(pawn + 0x354); // m_iHealth
-            int team = *(uint8_t*)(pawn + 0x3F3); // m_iTeamNum
-            uint8_t lifeState = *(uint8_t*)(pawn + 0x35C); // m_lifeState
+            Vector2 foot2d, head2d;
+            if (!WorldToScreen(origin, foot2d, vm, sw, sh)) continue;
+            if (!WorldToScreen(head,   head2d, vm, sw, sh)) continue;
 
-            // Skip dead players
-            if (health <= 0 || lifeState != 0) continue;
+            float bh = foot2d.y - head2d.y; if (bh < 4.f) continue;
+            float bw = bh * 0.45f;
+            ImU32 col = (team == 2) ? IM_COL32(255,80,80,255) : IM_COL32(80,130,255,255);
 
-            // Get game scene node for position
-            uintptr_t gameSceneNode = *(uintptr_t*)(pawn + 0x338); // m_pGameSceneNode
-            if (!gameSceneNode) continue;
+            if (g_espBoxes)
+                dl->AddRect(ImVec2(head2d.x-bw/2,head2d.y), ImVec2(head2d.x+bw/2,foot2d.y), col, 0,0,1.5f);
 
-            // Get origin (vec origin is at offset 0xD0 in CGameSceneNode)
-            Vector3 origin = *(Vector3*)(gameSceneNode + 0xD0);
+            if (g_espSkeleton)
+                DrawSkeleton(dl, pawn, vm, sw, sh, IM_COL32(255,255,255,180));
 
-            // World to screen
-            Vector2 screenPos;
-            Vector2 headScreenPos;
-            Vector3 headPos = origin;
-            headPos.z += 72.0f; // Approximate head height
+            if (g_espHeadDot)
+                dl->AddCircleFilled(ImVec2(head2d.x, head2d.y), bw * 0.18f, col);
 
-            if (!WorldToScreen(origin, screenPos, viewMatrix, screenWidth, screenHeight)) continue;
-            if (!WorldToScreen(headPos, headScreenPos, viewMatrix, screenWidth, screenHeight)) continue;
-
-            // Calculate box dimensions
-            float boxHeight = screenPos.y - headScreenPos.y;
-            float boxWidth = boxHeight * 0.5f;
-
-            // Team color
-            ImU32 color = (team == 2) ? IM_COL32(255, 100, 100, 255) : IM_COL32(100, 100, 255, 255); // T=red, CT=blue
-
-            // Draw box
-            if (g_bEspBoxes) {
-                drawList->AddRect(
-                    ImVec2(headScreenPos.x - boxWidth / 2, headScreenPos.y),
-                    ImVec2(headScreenPos.x + boxWidth / 2, screenPos.y),
-                    color, 0.0f, 0, 2.0f
-                );
+            if (g_espHealth) {
+                float pct = hp / 100.f;
+                ImU32 hcol = IM_COL32((int)(255*(1-pct)), (int)(255*pct), 0, 255);
+                dl->AddRectFilled(ImVec2(head2d.x-bw/2-6, foot2d.y),
+                                  ImVec2(head2d.x-bw/2-2, foot2d.y - bh*pct), hcol);
             }
 
-            // Draw health bar
-            if (g_bEspHealth) {
-                float healthPercent = health / 100.0f;
-                ImU32 healthColor = IM_COL32(255 * (1 - healthPercent), 255 * healthPercent, 0, 255);
-                
-                drawList->AddRectFilled(
-                    ImVec2(headScreenPos.x - boxWidth / 2 - 6, screenPos.y),
-                    ImVec2(headScreenPos.x - boxWidth / 2 - 2, screenPos.y - boxHeight * healthPercent),
-                    healthColor
-                );
-                drawList->AddRect(
-                    ImVec2(headScreenPos.x - boxWidth / 2 - 6, headScreenPos.y),
-                    ImVec2(headScreenPos.x - boxWidth / 2 - 2, screenPos.y),
-                    IM_COL32(0, 0, 0, 255)
-                );
-            }
-
-            // Draw name
-            if (g_bEspNames) {
-                // Get player name from controller
-                const char* name = (const char*)(controller + 0x6F8); // m_iszPlayerName
-                if (name && name[0]) {
-                    ImVec2 textSize = ImGui::CalcTextSize(name);
-                    drawList->AddText(
-                        ImVec2(headScreenPos.x - textSize.x / 2, headScreenPos.y - 15),
-                        IM_COL32(255, 255, 255, 255),
-                        name
-                    );
+            if (g_espNames) {
+                char name[128] = {};
+                __try { memcpy(name, (void*)(ctrl + (uintptr_t)H_PLAYERNAME), 127); }
+                __except(EXCEPTION_EXECUTE_HANDLER) {}
+                if (name[0]) {
+                    ImVec2 ts = ImGui::CalcTextSize(name);
+                    dl->AddText(ImVec2(head2d.x - ts.x/2, head2d.y - 14), IM_COL32(255,255,255,255), name);
                 }
             }
-        } // End of for loop
-
-        // Draw FOV circle
-        if (g_bEspFovCircle && g_bAimbotEnabled) {
-            drawList->AddCircle(
-                ImVec2(screenWidth / 2.0f, screenHeight / 2.0f),
-                g_fAimbotFov * 10.0f,
-                IM_COL32(255, 255, 255, 100),
-                64, 1.5f
-            );
+            drawn++;
         }
-    } // End of RenderESP function
 
+        // Reset stride if no players found so we re-detect next frame
+        if (drawn == 0) g_stride = 0;
 
-    Vector3 GetBonePosition(uintptr_t pawn, int boneId) {
-        uintptr_t gameSceneNode = *(uintptr_t*)(pawn + 0x338); // m_pGameSceneNode
-        if (!gameSceneNode) return { 0, 0, 0 };
-        
-        uintptr_t boneArray = *(uintptr_t*)(gameSceneNode + 0x1E0); // dwBoneMatrix
-        if (!boneArray) boneArray = *(uintptr_t*)(gameSceneNode + 0x1F0); // Try fallback
-        if (!boneArray) return { 0, 0, 0 };
-        
-        return *(Vector3*)(boneArray + boneId * 32);
+        // Debug line at bottom
+        char dbg[64]; sprintf_s(dbg, "ESP stride:0x%X drawn:%d", (unsigned)g_stride, drawn);
+        dl->AddText(ImVec2(10, (float)(sh-18)), IM_COL32(0,255,0,255), dbg);
     }
 
-    static uintptr_t g_lockedPawn = 0;
-
+    // =========================================================
+    // Aimbot (runs on separate thread, hold RMB)
+    // =========================================================
     void RunAimbot() {
-        if (!(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) {
-            g_lockedPawn = 0;
-            return;
-        }
+        if (!(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) return;
 
-        uintptr_t clientBase = (uintptr_t)GetModuleHandleA("client.dll");
-        if (!clientBase) return;
+        uintptr_t client = (uintptr_t)GetModuleHandleA("client.dll"); if (!client) return;
+        uintptr_t elist  = 0; SafeRead<uintptr_t>(client + OFF_ENTITY_LIST, elist); if (!elist) return;
+        uintptr_t lpawn  = 0; SafeRead<uintptr_t>(client + OFF_LOCAL_PAWN,  lpawn); if (!lpawn) return;
+        if (!g_stride) return;
 
-        uintptr_t entityList = *(uintptr_t*)(clientBase + 0x24ABF98);
-        if (!entityList) return;
+        // Current view angles
+        QAngle viewAngles{};
+        SafeRead<QAngle>(client + OFF_VIEW_ANGLES, viewAngles);
+        if (viewAngles.x < -90 || viewAngles.x > 90) return; // garbage, skip
 
-        uintptr_t localPawn = *(uintptr_t*)(clientBase + 0x2066AE0);
-        if (!localPawn) return;
+        // Local eye position
+        uintptr_t gsn = 0; SafeRead<uintptr_t>(lpawn + H_GAMESCENE, gsn); if (!gsn) return;
+        Vector3 origin{}; SafeRead<Vector3>(gsn + H_ABSORIGIN, origin);
+        Vector3 voff{0,0,64.f}; SafeRead<Vector3>(lpawn + H_VIEWOFFSET, voff);
+        if (voff.z < 10.f) voff.z = 64.f;
+        Vector3 eyePos = origin + voff;
 
-        uintptr_t localSceneNode = *(uintptr_t*)(localPawn + 0x338);
-        if (!localSceneNode) return;
-        
-        Vector3 localOrigin = *(Vector3*)(localSceneNode + 0xD0);
-        Vector3 viewOffset = *(Vector3*)(localPawn + 0xD58);
-        if (viewOffset.z < 10.0f) viewOffset.z = 64.0f;
-        
-        Vector3 eyePos = localOrigin + viewOffset;
-        
-        static DWORD lastAimLog = 0;
-        bool logThisFrame = (GetTickCount() - lastAimLog > 1000);
+        uint8_t localTeam = 0; SafeRead<uint8_t>(lpawn + H_TEAMNUM, localTeam);
 
-        if (logThisFrame) {
-            printf("[Aimbot] EyeZ: %.1f (OriginZ: %.1f, ViewOffZ: %.1f)\n", 
-                eyePos.z, localOrigin.z, viewOffset.z);
-        }
+        view_matrix_t vm; memcpy(&vm, (void*)(client + OFF_VIEW_MATRIX), sizeof(vm));
+        int sw = g_screenW, sh = g_screenH;
+        if (sw <= 0 || sh <= 0) return;
 
-        QAngle currentAngles = *(QAngle*)(clientBase + 0x2317708);
-        Vector3 aimPunch = *(Vector3*)(localPawn + 0x16CC);
-        int localTeam = *(uint8_t*)(localPawn + 0x3F3);
+        float bestDist = g_aimbotFov * 10.f;
+        QAngle bestAngle{};
+        bool found = false;
 
-        view_matrix_t viewMatrix;
-        memcpy(&viewMatrix, (void*)(clientBase + 0x230CC90), sizeof(view_matrix_t));
+        for (int i = 1; i <= 64; i++) {
+            uintptr_t ctrl = GetEntity(elist, i, g_stride); if (!ctrl) continue;
+            uintptr_t pawn = GetPawn(elist, ctrl, g_stride); if (!pawn || pawn == lpawn) continue;
 
-        ImGuiIO& io = ImGui::GetIO();
-        int screenWidth = (int)io.DisplaySize.x;
-        int screenHeight = (int)io.DisplaySize.y;
-        Vector2 screenCenter(screenWidth / 2.0f, screenHeight / 2.0f);
+            int hp = 0; SafeRead<int>(pawn + H_HEALTH, hp); if (hp <= 0 || hp > 100) continue;
+            uint8_t ls = 1; SafeRead<uint8_t>(pawn + H_LIFESTATE, ls); if (ls != 0) continue;
+            if (g_aimbotTeam) {
+                uint8_t t = 0; SafeRead<uint8_t>(pawn + H_TEAMNUM, t);
+                if (t == localTeam) continue;
+            }
 
-        float bestDist = g_fAimbotFov * 10.0f;
-        QAngle bestTargetAngle;
-        bool foundTarget = false;
-        
-        uintptr_t firstValidPawn = 0;
-        Vector3 firstValidTargetPos;
-        Vector2 firstValidScreenPos;
-        float firstValidDist = 0;
-        
-        int validCount = 0;
-        int boneFoundCount = 0;
+            Vector3 targetPos = GetBonePos(pawn, g_aimbotBone);
+            if (targetPos.x == 0 && targetPos.y == 0) continue;
 
-        // Sticky Target check: prioritized if still valid
-        if (g_lockedPawn) {
-            int hp = *(int*)(g_lockedPawn + 0x354);
-            int team = *(uint8_t*)(g_lockedPawn + 0x3F3);
-            if (hp > 0 && (localTeam != team || !g_bAimbotTeamCheck)) {
-                Vector3 targetPos = GetBonePosition(g_lockedPawn, g_nAimbotBone);
-                if (targetPos.x != 0.0f || targetPos.y != 0.0f) {
-                    Vector2 screenPos;
-                    if (WorldToScreen(targetPos, screenPos, viewMatrix, screenWidth, screenHeight)) {
-                        float dist = sqrtf(powf(screenPos.x - screenCenter.x, 2) + powf(screenPos.y - screenCenter.y, 2));
-                        if (dist < bestDist * 1.5f) { // Sticky leash is 1.5x FOV
-                            bestDist = dist;
-                            bestTargetAngle = Vector3::CalculateAngle(eyePos, targetPos);
-                            foundTarget = true;
-                            // Reset loop if we stay locked
-                        } else {
-                            g_lockedPawn = 0;
-                        }
-                    } else {
-                        g_lockedPawn = 0;
-                    }
-                } else {
-                    g_lockedPawn = 0;
-                }
-            } else {
-                g_lockedPawn = 0;
+            Vector2 scr{};
+            if (!WorldToScreen(targetPos, scr, vm, sw, sh)) continue;
+
+            float dx = scr.x - sw/2.f, dy = scr.y - sh/2.f;
+            float dist = sqrtf(dx*dx + dy*dy);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestAngle = Vector3::CalculateAngle(eyePos, targetPos);
+                found = true;
             }
         }
 
-        if (!foundTarget) {
-            for (int i = 0; i < 64; i++) {
-                uintptr_t listEntry = *(uintptr_t*)(entityList + 0x10 + 8 * (i >> 9));
-                if (!listEntry) continue;
+        if (!found) return;
 
-                uintptr_t controller = *(uintptr_t*)(listEntry + 0x70 * (i & 0x1FF));
-                if (!controller) continue;
+        // RCS
+        Vector3 punch{};
+        SafeRead<Vector3>(lpawn + H_AIMPUNCH, punch);
+        bestAngle.x -= punch.x * 2.f;
+        bestAngle.y -= punch.y * 2.f;
+        bestAngle.Clamp();
 
-                uint32_t pawnHandle = *(uint32_t*)(controller + 0x6C4);
-                if (!pawnHandle) continue;
-
-                uintptr_t pawnEntry = *(uintptr_t*)(entityList + 0x10 + 8 * ((pawnHandle & 0x7FFF) >> 9));
-                if (!pawnEntry) continue;
-
-                uintptr_t pawn = *(uintptr_t*)(pawnEntry + 0x70 * (pawnHandle & 0x1FF));
-                if (!pawn || pawn == localPawn) continue;
-
-                int health = *(int*)(pawn + 0x354);
-                uint8_t lifeState = *(uint8_t*)(pawn + 0x35C);
-                if (health <= 0 || lifeState != 0) continue;
-                
-                validCount++;
-
-                uintptr_t gameSceneNode = *(uintptr_t*)(pawn + 0x338);
-                uintptr_t boneArray = 0;
-                if (gameSceneNode) {
-                    boneArray = *(uintptr_t*)(gameSceneNode + 0x1E0);
-                    if (!boneArray) boneArray = *(uintptr_t*)(gameSceneNode + 0x1F0);
-                }
-
-                if (boneArray) boneFoundCount++;
-
-                if (g_bAimbotTeamCheck) {
-                    int enemyTeamNum = *(uint8_t*)(pawn + 0x3F3);
-                    if (localTeam == enemyTeamNum) continue;
-                }
-
-                if (!boneArray) continue;
-
-                Vector3 targetPos = GetBonePosition(pawn, g_nAimbotBone);
-                if (targetPos.x == 0.0f && targetPos.y == 0.0f) continue;
-
-                Vector2 targetScreen;
-                bool onScreen = WorldToScreen(targetPos, targetScreen, viewMatrix, screenWidth, screenHeight);
-                float dist = sqrtf(powf(targetScreen.x - screenCenter.x, 2) + powf(targetScreen.y - screenCenter.y, 2));
-
-                if (firstValidPawn == 0) {
-                    firstValidPawn = pawn;
-                    firstValidTargetPos = targetPos;
-                    firstValidScreenPos = targetScreen;
-                    firstValidDist = dist;
-                }
-
-                if (dist < bestDist) {
-                    bestDist = dist;
-                    bestTargetAngle = Vector3::CalculateAngle(eyePos, targetPos);
-                    foundTarget = true;
-                    g_lockedPawn = pawn;
-                }
-            }
+        // Smoothing
+        if (g_aimbotSmooth > 1.f) {
+            float dx = bestAngle.x - viewAngles.x;
+            float dy = bestAngle.y - viewAngles.y;
+            while (dy >  180.f) dy -= 360.f;
+            while (dy < -180.f) dy += 360.f;
+            bestAngle.x = viewAngles.x + dx / g_aimbotSmooth;
+            bestAngle.y = viewAngles.y + dy / g_aimbotSmooth;
+            bestAngle.Clamp();
         }
 
-        if (logThisFrame) {
-            if (boneFoundCount > 0) {
-                printf("[Debug] Target #1: Pawn: %p, WPos: %.1f %.1f %.1f, SPos: %.1f %.1f, Dist: %.1f, Found: %d\n", 
-                    (void*)firstValidPawn, firstValidTargetPos.x, firstValidTargetPos.y, firstValidTargetPos.z, 
-                    firstValidScreenPos.x, firstValidScreenPos.y, firstValidDist, foundTarget);
-                if (foundTarget) {
-                    printf("[Debug] Target Angle: %.2f, %.2f | Cur Angle: %.2f, %.2f | Locked: %s\n", 
-                        bestTargetAngle.x, bestTargetAngle.y, currentAngles.x, currentAngles.y, 
-                        g_lockedPawn ? "YES" : "NO");
-                }
-            }
-            lastAimLog = GetTickCount();
-        }
-
-        if (foundTarget) {
-            if (g_bAimbotRcs) {
-                bestTargetAngle.x -= aimPunch.x * 2.0f;
-                bestTargetAngle.y -= aimPunch.y * 2.0f;
-            }
-
-            bestTargetAngle.Clamp();
-
-            if (g_fAimbotSmooth > 1.0f) {
-                QAngle delta = bestTargetAngle - currentAngles;
-                delta.Clamp();
-                currentAngles.x += delta.x / g_fAimbotSmooth;
-                currentAngles.y += delta.y / g_fAimbotSmooth;
-            } else {
-                currentAngles = bestTargetAngle;
-            }
-
-            currentAngles.Clamp();
-            *(QAngle*)(clientBase + 0x2317708) = currentAngles;
-        }
+        *(QAngle*)(client + OFF_VIEW_ANGLES) = bestAngle;
     }
 
-
-    // Static variables for triggerbot state and debug timing
-    static DWORD lastTriggerbotLog = 0;
-    static int lastCrosshairId = -1;
+    // =========================================================
+    // Triggerbot
+    // =========================================================
+    static bool g_trigFiring = false;
 
     void RunTriggerbot() {
-        uintptr_t clientBase = (uintptr_t)GetModuleHandleA("client.dll");
-        if (!clientBase) return;
+        uintptr_t client = (uintptr_t)GetModuleHandleA("client.dll"); if (!client) return;
+        uintptr_t lpawn  = 0; SafeRead<uintptr_t>(client + OFF_LOCAL_PAWN, lpawn); if (!lpawn) return;
 
-        uintptr_t localPawn = *(uintptr_t*)(clientBase + cs2_dumper::offsets::client_dll::dwLocalPlayerPawn);
-        if (!localPawn) return;
+        int xhairId = 0; SafeRead<int>(lpawn + H_CROSSHAIRID, xhairId);
 
-        // Get crosshair entity ID (m_iIDEntIndex in C_CSPlayerPawnBase)
-        // offset 0x3EAC provided by user
-        int crosshairId = *(int*)(localPawn + 0x3EAC);
-        
-        // Debug log every 500ms to avoid spam
-        DWORD now = GetTickCount();
-        if (now - lastTriggerbotLog > 500 || crosshairId != lastCrosshairId) {
-            if (crosshairId > 0) {
-                printf("[Triggerbot] CrosshairID: %d\n", crosshairId);
-            }
-            lastTriggerbotLog = now;
-            lastCrosshairId = crosshairId;
+        if (xhairId <= 0) {
+            if (g_trigFiring) { *(int*)(client + cs2_dumper::buttons::attack) = 256; g_trigFiring = false; }
+            return;
         }
+        if (!g_stride) return;
 
-        // Entity IDs can be much higher than 64 in CS2!
-        // Only filter out invalid (0 or negative)
-        if (crosshairId <= 0) return;
-
-        // Get entity at crosshair using the full entity handle
-        uintptr_t entityList = *(uintptr_t*)(clientBase + cs2_dumper::offsets::client_dll::dwEntityList);
-        if (!entityList) {
-            printf("[Triggerbot] Entity list is null\n");
+        uintptr_t elist = 0; SafeRead<uintptr_t>(client + OFF_ENTITY_LIST, elist); if (!elist) return;
+        uintptr_t target = GetEntity(elist, xhairId & 0x7FFF, g_stride); if (!target) {
+            if (g_trigFiring) { *(int*)(client + cs2_dumper::buttons::attack) = 256; g_trigFiring = false; }
             return;
         }
 
-        // Use correct entity lookup with crosshairId (mask with 0x7FFF for safety)
-        int entityIndex = crosshairId & 0x7FFF;
-        uintptr_t listEntry = *(uintptr_t*)(entityList + 0x10 + 8 * (entityIndex >> 9));
-        if (!listEntry) {
-            printf("[Triggerbot] List entry is null for ID %d (index %d)\n", crosshairId, entityIndex);
-            return;
-        }
+        int hp = 0; SafeRead<int>(target + H_HEALTH, hp);
+        uint8_t localTeam = 0, targetTeam = 0;
+        SafeRead<uint8_t>(lpawn   + H_TEAMNUM, localTeam);
+        SafeRead<uint8_t>(target  + H_TEAMNUM, targetTeam);
 
-        uintptr_t entity = *(uintptr_t*)(listEntry + 0x70 * (entityIndex & 0x1FF));
-        if (!entity) {
-            printf("[Triggerbot] Entity is null for ID %d (index %d)\n", crosshairId, entityIndex);
-            return;
-        }
-
-        // Check entity health
-        int entityHealth = *(int*)(entity + 0x354);
-        if (entityHealth <= 0) {
-            return; // Dead entity
-        }
-
-        // Check if enemy
-        int localTeam = *(uint8_t*)(localPawn + 0x3F3);
-        int entityTeam = *(uint8_t*)(entity + 0x3F3);
-
-        printf("[Triggerbot] Entity HP: %d, LocalTeam: %d, EntityTeam: %d\n", entityHealth, localTeam, entityTeam);
-
-        // Team check removed - shoot anyone at crosshair
-        if (entityTeam != 0) {
-            printf("[Triggerbot] SHOOTING at target!\n");
-            
-            // Use SendInput for reliable input simulation
-            INPUT inputs[2] = {};
-            
-            // Mouse down
-            inputs[0].type = INPUT_MOUSE;
-            inputs[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-            
-            // Mouse up
-            inputs[1].type = INPUT_MOUSE;
-            inputs[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-            
-            // Send mouse down
-            SendInput(1, &inputs[0], sizeof(INPUT));
-            Sleep(30);
-            // Send mouse up
-            SendInput(1, &inputs[1], sizeof(INPUT));
+        if (hp > 0 && targetTeam != localTeam && targetTeam != 0) {
+            if (!g_trigFiring) Sleep(12); // small reaction delay
+            *(int*)(client + cs2_dumper::buttons::attack) = 65537;
+            g_trigFiring = true;
+        } else {
+            if (g_trigFiring) { *(int*)(client + cs2_dumper::buttons::attack) = 256; g_trigFiring = false; }
         }
     }
 
-    // Aimbot thread - runs independently from render loop
-    DWORD WINAPI AimbotThread(LPVOID lpParam) {
-        printf("[+] Aimbot thread started\n");
-        
+    // =========================================================
+    // Threads
+    // =========================================================
+    DWORD WINAPI AimbotThread(LPVOID) {
         while (g_bRunning) {
-            if (g_bAimbotEnabled) {
-                RunAimbot();
-            }
-            Sleep(1); // ~1000Hz polling rate
+            if (g_aimbotEnabled) { __try { RunAimbot(); } __except(EXCEPTION_EXECUTE_HANDLER) {} }
+            Sleep(1);
         }
-        
-        printf("[+] Aimbot thread exiting\n");
         return 0;
     }
 
-    // Triggerbot thread - runs independently from render loop
-    DWORD WINAPI TriggerbotThread(LPVOID lpParam) {
-        printf("[+] Triggerbot thread started\n");
-        
+    DWORD WINAPI TrigThread(LPVOID) {
         while (g_bRunning) {
-            if (g_bTriggerbotEnabled) {
-                RunTriggerbot();
+            if (g_trigEnabled) { __try { RunTriggerbot(); } __except(EXCEPTION_EXECUTE_HANDLER) {} }
+            else if (g_trigFiring) {
+                __try {
+                    uintptr_t c = (uintptr_t)GetModuleHandleA("client.dll");
+                    if (c) *(int*)(c + cs2_dumper::buttons::attack) = 256;
+                } __except(EXCEPTION_EXECUTE_HANDLER) {}
+                g_trigFiring = false;
             }
-            Sleep(5); // ~200Hz polling rate (enough for triggerbot)
+            Sleep(2);
         }
-        
-        printf("[+] Triggerbot thread exiting\n");
         return 0;
     }
-}
 
+    // =========================================================
+    // Initialize / Shutdown
+    // =========================================================
+    void Initialize() {
+        // Create dummy window/device just to get the vtable
+        WNDCLASSEXA wc{ sizeof(wc), CS_CLASSDC, DefWindowProcA, 0,0, GetModuleHandleA(nullptr), 0,0,0,0,"DXHook",0 };
+        RegisterClassExA(&wc);
+        HWND hw = CreateWindowExA(0, "DXHook", "", WS_OVERLAPPEDWINDOW, 0,0,1,1, nullptr, nullptr, wc.hInstance, nullptr);
+
+        DXGI_SWAP_CHAIN_DESC sd{};
+        sd.BufferCount = 1; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.OutputWindow = hw;
+        sd.SampleDesc.Count = 1; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+        ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
+        IDXGISwapChain* swapchain = nullptr; D3D_FEATURE_LEVEL fl;
+
+        if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+            nullptr, 0, D3D11_SDK_VERSION, &sd, &swapchain, &dev, &fl, &ctx))) {
+            DestroyWindow(hw); UnregisterClassA("DXHook", wc.hInstance); return;
+        }
+
+        void** vtable     = *(void***)swapchain;
+        void*  pPresent   = vtable[8];
+        void*  pResizeBuf = vtable[13];
+
+        ctx->Release(); dev->Release(); swapchain->Release();
+        DestroyWindow(hw); UnregisterClassA("DXHook", wc.hInstance);
+
+        MH_Initialize();
+        MH_CreateHook(pPresent,   &hkPresent,       (void**)&oPresent);
+        MH_EnableHook(pPresent);
+        MH_CreateHook(pResizeBuf, &hkResizeBuffers, (void**)&oResizeBuffers);
+        MH_EnableHook(pResizeBuf);
+
+        g_bRunning = true;
+        g_hAimbotThread = CreateThread(nullptr, 0, AimbotThread, nullptr, 0, nullptr);
+        g_hTrigThread   = CreateThread(nullptr, 0, TrigThread,   nullptr, 0, nullptr);
+    }
+
+    void Shutdown() {
+        g_bRunning = false;
+        if (g_hAimbotThread) { WaitForSingleObject(g_hAimbotThread, 1000); CloseHandle(g_hAimbotThread); }
+        if (g_hTrigThread)   { WaitForSingleObject(g_hTrigThread,   1000); CloseHandle(g_hTrigThread);   }
+        MH_DisableHook(MH_ALL_HOOKS); MH_Uninitialize();
+        if (oWndProc) SetWindowLongPtrA(g_hWnd, GWLP_WNDPROC, (LONG_PTR)oWndProc);
+        if (g_bInit) { ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext(); }
+        if (g_pRTV)    g_pRTV->Release();
+        if (g_pContext) g_pContext->Release();
+        if (g_pDevice)  g_pDevice->Release();
+    }
+
+} // namespace Hooks

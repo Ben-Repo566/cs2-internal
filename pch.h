@@ -21,9 +21,9 @@
 #include "imgui-master/backends/imgui_impl_win32.h"
 
 // CS2 Dumps
-#include "C:/Users/MSZ/Downloads/output/offsets.hpp"
-#include "C:/Users/MSZ/Downloads/output/client_dll.hpp"
-#include "C:/Users/MSZ/Downloads/output/buttons.hpp"
+#include "output/offsets.hpp"
+#include "output/client_dll.hpp"
+#include "output/buttons.hpp"
 
 // STL
 #include <cstdint>
