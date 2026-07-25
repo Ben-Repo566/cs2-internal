@@ -32,25 +32,28 @@ namespace Hooks {
     HWND                     g_hWnd             = nullptr;
     bool                     g_bInit            = false;
 
-    // --- Module offsets (2026-03-09 dump) ---
-    constexpr uintptr_t OFF_ENTITY_LIST       = 0x24AD228;
-    constexpr uintptr_t OFF_LOCAL_PAWN        = 0x2067B60;
-    constexpr uintptr_t OFF_VIEW_MATRIX       = 0x230DF20;
-    constexpr uintptr_t OFF_VIEW_ANGLES       = 0x2318648;
+    // --- Module offsets (2026-07-25 dump) ---
+    constexpr uintptr_t OFF_ENTITY_LIST       = 0x254FE70;
+    constexpr uintptr_t OFF_LOCAL_PAWN        = 0x23A5238;
+    constexpr uintptr_t OFF_VIEW_MATRIX       = 0x23AA340;
+    constexpr uintptr_t OFF_VIEW_ANGLES       = 0x23BAE18;
 
     // --- Schema offsets (hardcoded from dump, stable across CS2 updates) ---
-    constexpr uintptr_t H_HEALTH       = 0x354;  // C_BaseEntity::m_iHealth
-    constexpr uintptr_t H_TEAMNUM      = 0x3F3;  // C_BaseEntity::m_iTeamNum
-    constexpr uintptr_t H_LIFESTATE    = 0x35C;  // C_BaseEntity::m_lifeState
-    constexpr uintptr_t H_GAMESCENE    = 0x338;  // C_BaseEntity::m_pGameSceneNode
-    constexpr uintptr_t H_ABSORIGIN    = 0xD0;   // CGameSceneNode::m_vecAbsOrigin
-    constexpr uintptr_t H_HPLAYERPAWN  = 0x90C;  // CCSPlayerController::m_hPlayerPawn
-    constexpr uintptr_t H_HPAWN        = 0x6C4;  // CBasePlayerController::m_hPawn
-    constexpr uintptr_t H_PLAYERNAME   = 0x6F8;  // CBasePlayerController::m_iszPlayerName
-    constexpr uintptr_t H_VIEWOFFSET   = 0xD58;  // C_BaseModelEntity::m_vecViewOffset
-    constexpr uintptr_t H_AIMPUNCH     = 0x16CC; // C_CSPlayerPawn::m_aimPunchAngle
-    constexpr uintptr_t H_CROSSHAIRID  = 0x3EAC; // C_CSPlayerPawn::m_iIDEntIndex
-    constexpr uintptr_t BONE_ARRAY_OFF = 0x160 + 0x80; // CSkeletonInstance::m_modelState + 0x80
+    constexpr uintptr_t H_HEALTH       = 0x34C;  // C_BaseEntity::m_iHealth
+    constexpr uintptr_t H_TEAMNUM      = 0x3E7;  // C_BaseEntity::m_iTeamNum
+    constexpr uintptr_t H_LIFESTATE    = 0x354;  // C_BaseEntity::m_lifeState
+    constexpr uintptr_t H_GAMESCENE    = 0x330;  // C_BaseEntity::m_pGameSceneNode
+    constexpr uintptr_t H_ABSORIGIN    = 0xC8;   // CGameSceneNode::m_vecAbsOrigin
+    constexpr uintptr_t H_HPLAYERPAWN  = 0x914;  // CCSPlayerController::m_hPlayerPawn
+    constexpr uintptr_t H_HPAWN        = 0x6BC;  // CBasePlayerController::m_hPawn
+    constexpr uintptr_t H_PLAYERNAME   = 0x6F4;  // CBasePlayerController::m_iszPlayerName
+    constexpr uintptr_t H_VIEWOFFSET   = 0xE78;  // C_BaseModelEntity::m_vecViewOffset
+    constexpr uintptr_t H_AIMPUNCH_SVC = 0x14B8; // C_CSPlayerPawn::m_pAimPunchServices (ptr)
+    constexpr uintptr_t H_AIMPUNCH     = 0x50;   // CCSPlayer_AimPunchServices::m_predictableBaseAngle
+    constexpr uintptr_t H_CROSSHAIRID  = 0x341C; // C_CSPlayerPawn::m_iIDEntIndex
+    constexpr uintptr_t BONE_ARRAY_OFF = 0x140 + 0x80; // CSkeletonInstance::m_modelState + 0x80
+    constexpr uintptr_t H_FLAGS        = 0x3F4;  // C_BaseEntity::m_fFlags
+    constexpr uint32_t  FL_ONGROUND    = 1 << 0;
 
     // --- Feature toggles ---
     bool g_espEnabled    = true;
@@ -66,6 +69,7 @@ namespace Hooks {
     bool g_aimbotTeam    = true;
     int  g_aimbotBone    = 6; // head
     bool g_trigEnabled   = false;
+    bool g_bhopEnabled   = false;
 
     // --- State ---
     bool           g_bRunning       = true;
@@ -74,6 +78,7 @@ namespace Hooks {
     int            g_screenH        = 1080;
     HANDLE         g_hAimbotThread  = nullptr;
     HANDLE         g_hTrigThread    = nullptr;
+    HANDLE         g_hBhopThread    = nullptr;
     uintptr_t      g_stride         = 0; // auto-detected entity stride
 
     // --- Forward declarations ---
@@ -81,8 +86,10 @@ namespace Hooks {
     void RenderESP();
     void RunAimbot();
     void RunTriggerbot();
+    void RunBhop();
     DWORD WINAPI AimbotThread(LPVOID);
     DWORD WINAPI TrigThread(LPVOID);
+    DWORD WINAPI BhopThread(LPVOID);
 
     // =========================================================
     // Entity helpers
@@ -232,6 +239,9 @@ namespace Hooks {
         }
         if (ImGui::CollapsingHeader("Triggerbot")) {
             ImGui::Checkbox("Enable Triggerbot", &g_trigEnabled);
+        }
+        if (ImGui::CollapsingHeader("Movement")) {
+            ImGui::Checkbox("Auto Bhop (hold SPACE)", &g_bhopEnabled);
         }
 
         ImGui::Separator();
@@ -401,7 +411,9 @@ namespace Hooks {
 
         // RCS
         Vector3 punch{};
-        SafeRead<Vector3>(lpawn + H_AIMPUNCH, punch);
+        uintptr_t aimPunchSvc = 0;
+        if (SafeRead<uintptr_t>(lpawn + H_AIMPUNCH_SVC, aimPunchSvc) && aimPunchSvc)
+            SafeRead<Vector3>(aimPunchSvc + H_AIMPUNCH, punch);
         bestAngle.x -= punch.x * 2.f;
         bestAngle.y -= punch.y * 2.f;
         bestAngle.Clamp();
@@ -458,6 +470,31 @@ namespace Hooks {
     }
 
     // =========================================================
+    // Auto Bhop
+    // =========================================================
+    static bool g_bhopJumping = false;
+
+    void RunBhop() {
+        uintptr_t client = (uintptr_t)GetModuleHandleA("client.dll"); if (!client) return;
+
+        if (!(GetAsyncKeyState(VK_SPACE) & 0x8000)) {
+            if (g_bhopJumping) { *(int*)(client + cs2_dumper::buttons::jump) = 256; g_bhopJumping = false; }
+            return;
+        }
+
+        uintptr_t lpawn = 0; SafeRead<uintptr_t>(client + OFF_LOCAL_PAWN, lpawn); if (!lpawn) return;
+
+        uint32_t flags = 0; SafeRead<uint32_t>(lpawn + H_FLAGS, flags);
+        if (flags & FL_ONGROUND) {
+            *(int*)(client + cs2_dumper::buttons::jump) = 65537;
+            g_bhopJumping = true;
+        } else if (g_bhopJumping) {
+            *(int*)(client + cs2_dumper::buttons::jump) = 256;
+            g_bhopJumping = false;
+        }
+    }
+
+    // =========================================================
     // Threads
     // =========================================================
     DWORD WINAPI AimbotThread(LPVOID) {
@@ -479,6 +516,14 @@ namespace Hooks {
                 g_trigFiring = false;
             }
             Sleep(2);
+        }
+        return 0;
+    }
+
+    DWORD WINAPI BhopThread(LPVOID) {
+        while (g_bRunning) {
+            if (g_bhopEnabled) { __try { RunBhop(); } __except(EXCEPTION_EXECUTE_HANDLER) {} }
+            Sleep(1);
         }
         return 0;
     }
@@ -521,12 +566,14 @@ namespace Hooks {
         g_bRunning = true;
         g_hAimbotThread = CreateThread(nullptr, 0, AimbotThread, nullptr, 0, nullptr);
         g_hTrigThread   = CreateThread(nullptr, 0, TrigThread,   nullptr, 0, nullptr);
+        g_hBhopThread   = CreateThread(nullptr, 0, BhopThread,   nullptr, 0, nullptr);
     }
 
     void Shutdown() {
         g_bRunning = false;
         if (g_hAimbotThread) { WaitForSingleObject(g_hAimbotThread, 1000); CloseHandle(g_hAimbotThread); }
         if (g_hTrigThread)   { WaitForSingleObject(g_hTrigThread,   1000); CloseHandle(g_hTrigThread);   }
+        if (g_hBhopThread)   { WaitForSingleObject(g_hBhopThread,   1000); CloseHandle(g_hBhopThread);   }
         MH_DisableHook(MH_ALL_HOOKS); MH_Uninitialize();
         if (oWndProc) SetWindowLongPtrA(g_hWnd, GWLP_WNDPROC, (LONG_PTR)oWndProc);
         if (g_bInit) { ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext(); }
