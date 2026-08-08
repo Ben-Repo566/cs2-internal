@@ -32,8 +32,8 @@ namespace Hooks {
     HWND                     g_hWnd             = nullptr;
     bool                     g_bInit            = false;
 
-    // --- Module offsets (2026-07-25 dump) ---
-    constexpr uintptr_t OFF_ENTITY_LIST       = 0x254FE70;
+    // --- Module offsets (2026-08-07 dump) ---
+    constexpr uintptr_t OFF_ENTITY_LIST       = 0x254FE80;
     constexpr uintptr_t OFF_LOCAL_PAWN        = 0x23A5238;
     constexpr uintptr_t OFF_VIEW_MATRIX       = 0x23AA340;
     constexpr uintptr_t OFF_VIEW_ANGLES       = 0x23BAE18;
@@ -50,7 +50,7 @@ namespace Hooks {
     constexpr uintptr_t H_VIEWOFFSET   = 0xE78;  // C_BaseModelEntity::m_vecViewOffset
     constexpr uintptr_t H_AIMPUNCH_SVC = 0x14B8; // C_CSPlayerPawn::m_pAimPunchServices (ptr)
     constexpr uintptr_t H_AIMPUNCH     = 0x50;   // CCSPlayer_AimPunchServices::m_predictableBaseAngle
-    constexpr uintptr_t H_CROSSHAIRID  = 0x341C; // C_CSPlayerPawn::m_iIDEntIndex
+    constexpr uintptr_t H_CROSSHAIRID  = 0x342C; // C_CSPlayerPawn::m_iIDEntIndex
     constexpr uintptr_t BONE_ARRAY_OFF = 0x140 + 0x80; // CSkeletonInstance::m_modelState + 0x80
     constexpr uintptr_t H_FLAGS        = 0x3F4;  // C_BaseEntity::m_fFlags
     constexpr uint32_t  FL_ONGROUND    = 1 << 0;
@@ -265,13 +265,13 @@ namespace Hooks {
             for (uintptr_t s : {(uintptr_t)0x78, (uintptr_t)0x70, (uintptr_t)0x80}) {
                 for (int i = 1; i <= 64; i++) {
                     uintptr_t ctrl = GetEntity(elist, i, s); if (!ctrl) continue;
-                    uintptr_t pw   = GetPawn(elist, ctrl, s); if (!pw) continue;
+                    uintptr_t pw   = GetPawn(elist, ctrl, s); if (!pw || pw == lpawn) continue; // skip self, must resolve another player
                     int hp = 0; SafeRead<int>(pw + H_HEALTH, hp);
                     if (hp > 0 && hp <= 100) { g_stride = s; break; }
                 }
                 if (g_stride) break;
             }
-            if (!g_stride) return; // no players yet, try next frame
+            if (!g_stride) return; // no other players yet, try next frame
         }
 
         ImGuiIO& io  = ImGui::GetIO();

@@ -1,5 +1,5 @@
 // Generated using https://github.com/a2x/cs2-dumper
-// 2026-07-25 03:29:11.295020 UTC
+// 2026-08-07 15:50:02.275816800 UTC
 
 namespace CS2Dumper.Schemas {
     // Module: server.dll
@@ -2860,7 +2860,7 @@ namespace CS2Dumper.Schemas {
             VR_HAND_HAPTIC_PULSE_STRONG = 0x2
         }
         // Alignment: 4
-        // Member count: 147
+        // Member count: 133
         public enum EGCItemMsg : uint {
             k_EMsgGCBase = 0x3E8,
             k_EMsgGCSetItemPosition = 0x3E9,
@@ -2947,20 +2947,6 @@ namespace CS2Dumper.Schemas {
             k_EMsgGCCasketItemAdd = 0x444,
             k_EMsgGCCasketItemExtract = 0x445,
             k_EMsgGCCasketItemLoadContents = 0x446,
-            k_EMsgGCTradingBase = 0x5DC,
-            k_EMsgGCTrading_InitiateTradeRequest = 0x5DD,
-            k_EMsgGCTrading_InitiateTradeResponse = 0x5DE,
-            k_EMsgGCTrading_StartSession = 0x5DF,
-            k_EMsgGCTrading_SetItem = 0x5E0,
-            k_EMsgGCTrading_RemoveItem = 0x5E1,
-            k_EMsgGCTrading_UpdateTradeInfo = 0x5E2,
-            k_EMsgGCTrading_SetReadiness = 0x5E3,
-            k_EMsgGCTrading_ReadinessResponse = 0x5E4,
-            k_EMsgGCTrading_SessionClosed = 0x5E5,
-            k_EMsgGCTrading_CancelSession = 0x5E6,
-            k_EMsgGCTrading_TradeChatMsg = 0x5E7,
-            k_EMsgGCTrading_ConfirmOffer = 0x5E8,
-            k_EMsgGCTrading_TradeTypingChatMsg = 0x5E9,
             k_EMsgGCServerBrowser_FavoriteServer = 0x641,
             k_EMsgGCServerBrowser_BlacklistServer = 0x642,
             k_EMsgGCServerRentalsBase = 0x6A4,
@@ -5674,7 +5660,7 @@ namespace CS2Dumper.Schemas {
             public const nint m_WaitComplete = 0xE0; // CPulse_ResumePoint
         }
         // Parent: CCSPlayerPawnBase
-        // Field count: 104
+        // Field count: 105
         public static class CCSPlayerPawn {
             public const nint m_pBulletServices = 0xD38; // CCSPlayer_BulletServices*
             public const nint m_pHostageServices = 0xD40; // CCSPlayer_HostageServices*
@@ -5773,13 +5759,14 @@ namespace CS2Dumper.Schemas {
             public const nint m_bGrenadeParametersStashed = 0x1324; // bool
             public const nint m_angStashedShootAngles = 0x1328; // QAngle
             public const nint m_vecStashedGrenadeThrowPosition = 0x1334; // VectorWS
-            public const nint m_vecStashedVelocity = 0x1340; // Vector
-            public const nint m_bCommittingSuicideOnTeamChange = 0x1358; // bool
-            public const nint m_wasNotKilledNaturally = 0x1359; // bool
-            public const nint m_fImmuneToGunGameDamageTime = 0x135C; // GameTime_t
-            public const nint m_bGunGameImmunity = 0x1360; // bool
-            public const nint m_fMolotovDamageTime = 0x1364; // float32
-            public const nint m_angEyeAngles = 0x1368; // QAngle
+            public const nint m_vecStashedGrenadeThrowPawnCenter = 0x1340; // VectorWS
+            public const nint m_vecStashedVelocity = 0x134C; // Vector
+            public const nint m_bCommittingSuicideOnTeamChange = 0x1360; // bool
+            public const nint m_wasNotKilledNaturally = 0x1361; // bool
+            public const nint m_fImmuneToGunGameDamageTime = 0x1364; // GameTime_t
+            public const nint m_bGunGameImmunity = 0x1368; // bool
+            public const nint m_fMolotovDamageTime = 0x136C; // float32
+            public const nint m_angEyeAngles = 0x1370; // QAngle
         }
         // Parent: CBaseEntity
         // Field count: 22
